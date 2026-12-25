@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 620 804" width="620" height="804" font-family="-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15">
+<title>Example Pocket Crew chat</title>
+<rect width="620" height="804" rx="18" fill="#dfe7ec"/>
+<path d="M0 60V18A18 18 0 0 1 18 0H602A18 18 0 0 1 620 18V60Z" fill="#17324d"/>
+<text x="24" y="37" fill="#ffffff" font-size="17" font-weight="600">Pocket Crew</text>
+<text x="596" y="37" fill="#b9cbd9" font-size="13" text-anchor="end">Example with a made-up plant app</text>
+<rect x="484" y="78" width="112" height="43" rx="14" fill="#d9f2e3"/>
+<text x="500" y="105" fill="#17212b">growth run</text>
+<rect x="24" y="133" width="350" height="43" rx="14" fill="#ffffff"/>
+<text x="40" y="160" fill="#17212b">Growth is on it. This can take a few minutes.</text>
+<rect x="24" y="188" width="430" height="253" rx="14" fill="#ffffff"/>
+<text x="40" y="215" font-weight="600" fill="#17212b">Growth proposes: Show one plant, thirty days</text>
+<text x="40" y="257" fill="#17212b">Why: People like the photo diary most, and it</text>
+<text x="40" y="278" fill="#17212b">is free to try.</text>
+<text x="40" y="320" fill="#17212b">Review by the Growth Lead: Cut a claim about plant</text>
+<text x="40" y="341" fill="#17212b">health that had no source.</text>
+<text x="40" y="383" fill="#17212b">Your call: Do you have a month of photos to use?</text>
+<text x="40" y="425" fill="#17212b">Written by Codex</text>
+<rect x="24" y="453" width="400" height="190" rx="14" fill="#ffffff"/>
+<text x="40" y="480" fill="#17212b">Hook: “I almost threw this plant away.”</text>
+<text x="40" y="522" fill="#17212b">1. Day 1 photo, full screen.</text>
+<text x="40" y="543" fill="#17212b">2. Swipe through the diary, one photo a second.</text>
+<text x="40" y="564" fill="#17212b">3. End on today’s photo.</text>
+<text x="40" y="606" fill="#17212b">Caption: Thirty days, one windowsill.</text>
+<text x="40" y="627" fill="#17212b">Watch: saves in the first three days.</text>
+<rect x="526" y="655" width="70" height="43" rx="14" fill="#d9f2e3"/>
+<text x="542" y="682" fill="#17212b">used</text>
+<rect x="24" y="710" width="430" height="64" rx="14" fill="#ffffff"/>
+<text x="40" y="737" fill="#17212b">Noted for “Show one plant, thirty days”. The next</text>
+<text x="40" y="758" fill="#17212b">run will take it into account.</text>
+</svg>
