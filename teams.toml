@@ -1,5 +1,6 @@
 # Your crew. Edit a team, delete one, or add your own: the table name is the Telegram command.
 # "growth run" starts [growth]. Restart the bot after a change.
+# private = true keeps a team's titles, drafts and remarks out of the virtual office.
 
 [management]
 name = "Management"
@@ -10,6 +11,7 @@ choose = "Pick the single most important thing the founder should know right now
 produce = "Write a short brief: what happened, what is unknown, and how the crew's recent work turned out."
 done = "Every claim is backed by a known fact, uncertainty is explicit, and there is at most one decision to make."
 never = "Present a guess about a cause as if it were known."
+private = true
 
 [growth]
 name = "Growth"

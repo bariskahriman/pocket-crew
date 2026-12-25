@@ -15,3 +15,4 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python tests/test_pocket_crew.py
+      - run: python tests/test_office.py

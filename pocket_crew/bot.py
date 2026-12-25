@@ -5,7 +5,7 @@ import sys
 import time
 from datetime import datetime, timezone
 
-from . import crew
+from . import crew, office
 from .models import ModelError
 from .telegram import TelegramError
 
@@ -21,15 +21,28 @@ fact: what you already tried and how it went"""
 
 
 class Bot:
-    def __init__(self, telegram, models, teams, path, language="English", daily_runs=5):
+    def __init__(self, telegram, models, teams, path, language="English", daily_runs=5, status_file=None):
         self.telegram, self.models, self.teams = telegram, models, teams
         self.language, self.daily_runs = language, daily_runs
+        self.status_file, self.office_failed = status_file, False
         self.db = sqlite3.connect(path)
         self.db.executescript(
             "CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, value INTEGER);"
             "CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, text TEXT);"
             "CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, day TEXT, team TEXT, title TEXT,"
             " outcome TEXT, draft TEXT, reply TEXT);")
+
+    def office(self, *active):
+        """Tell the virtual office what is happening. A failure here must never affect a run."""
+        if not self.status_file:
+            return
+        try:
+            office.write(self.status_file, self.db, self.teams, *active)
+            self.office_failed = False
+        except Exception as error:
+            if not self.office_failed:
+                log("office", error)
+            self.office_failed = True
 
     def help(self):
         return "\n".join(["Start a team:", *(f"• {key} run" for key in self.teams),
@@ -93,12 +106,18 @@ class Bot:
         with self.db:
             row = self.db.execute("INSERT INTO runs(day, team, title, outcome) VALUES(?,?,'','interrupted')",
                                   (today, key)).lastrowid
-        result, outcome = {}, "failed"
+        result, outcome, steps = {}, "failed", iter(office.STEPS)
+        self.office(key, office.STEPS[0], row)
+
+        def ask(prompt, schema):
+            self.office(key, next(steps), row)
+            return self.models.ask(prompt, schema)
+
         try:
             self.telegram.text(f"{team['name']} is on it. This can take a few minutes.")
             self.models.used.clear()
             try:
-                result = crew.run(self.models.ask, team, self.language, facts, history, drafts, topic)
+                result = crew.run(ask, team, self.language, facts, history, drafts, topic)
             except (ModelError, ValueError, KeyError) as error:
                 log("run", error)
                 reason = str(error) if isinstance(error, ModelError) else "the answer was incomplete"
@@ -112,6 +131,7 @@ class Bot:
             with self.db:
                 self.db.execute("UPDATE runs SET title=?, outcome=?, draft=? WHERE id=?",
                                 (result.get("title", ""), outcome, result.get("draft", ""), row))
+            self.office()
 
     def handle(self, message):
         sender, chat, text = message.get("from") or {}, message.get("chat") or {}, message.get("text")
@@ -138,6 +158,7 @@ class Bot:
 
     def step(self):
         """Handle one batch. The offset is saved first, so a crash never repeats a message or a run."""
+        self.office()  # also the sign of life, about once a minute
         saved = self.db.execute("SELECT value FROM state WHERE name='offset'").fetchone()
         for update in self.telegram.updates(saved[0] if saved else 0):
             self.save_offset(update["update_id"] + 1)

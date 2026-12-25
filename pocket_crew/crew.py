@@ -34,6 +34,8 @@ def load(path):
         missing = [f for f in FIELDS if not isinstance(team, dict) or not isinstance(team.get(f), str)]
         if missing:
             raise ValueError(f"[{key}] is missing: {', '.join(missing)}")
+        if not isinstance(team.get("private", False), bool):
+            raise ValueError(f"[{key}] private must be true or false")
     if not teams:
         raise ValueError("teams.toml has no teams")
     return teams
