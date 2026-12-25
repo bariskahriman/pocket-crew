@@ -15,7 +15,8 @@ Every team has two members. The lead picks one idea, the specialist drafts it, a
 - **No API key to buy.** It uses the Codex CLI or Claude Code you are already signed in to. When one is out of quota, the other takes over.
 - **Drafts, never actions.** It cannot post, spend or change anything. You decide what happens next.
 - **It learns what you like.** Reply `rejected: too long` and the next run knows.
-- **Small enough to read.** About 800 lines of Python, no dependencies.
+- **You see what it costs.** Send `status` for today's tokens and how full your plan's limits are.
+- **Small enough to read.** About 1,000 lines of Python, no dependencies.
 
 ## How a run works
 
@@ -69,7 +70,25 @@ Then:
 | `growth run` | One run by the Growth team |
 | `growth run: back to school` | The same, on a topic you choose |
 | `used`, `edited`, `rejected: too long` | Your verdict on the last draft |
-| `status` | Today's runs and the last result |
+| `status` | Today's runs, the last result and [AI use](#what-a-run-costs) |
+
+## What a run costs
+
+The crew uses the plan you already pay for, so `status` shows how much of it went where:
+
+```text
+Up and running. 2/5 runs today, 6 facts.
+Last run: growth, Back to school clip, fixed.
+AI use today: Claude 3 calls, 14k tokens; Codex 3 calls, 21k tokens.
+Claude limit (2026-01-15 14:20): 5-hour 12%, weekly 33% (+1)
+Codex limit (2026-01-15 09:05): 5-hour 8% (+3), weekly 21%
+```
+
+*Sample numbers.* Tokens count what was sent and received, cached input included, and the day is in UTC. Each limit line shows how full that limit was after the last run on that model, with the rise during the run in brackets.
+
+- Limits move in whole percents, so a small run may show no rise. Anything else you do on the same plan at that moment is included.
+- Codex is asked for its limits before and after a run, without a model call. Claude reports them with its answers, so its rise is measured from the first answer to the last.
+- What cannot be read is shown as `not measured` or `could not be read`, never as zero. It does not stop the run.
 
 ## Watch them work
 
@@ -108,7 +127,7 @@ Restart the bot and send `support run`. Reload the office page to see the new ro
 ## Privacy and safety
 
 - The bot answers one private chat, paired with a one-time code.
-- Your facts, history and bot token stay in `~/.pocket-crew`, readable only by your user.
+- Your facts, history, usage records and bot token stay in `~/.pocket-crew`, readable only by your user.
 - Each run sends your facts, recent titles, replies and drafts to the model you use. Messages also pass through Telegram. **Do not store secrets or customer data as facts.**
 - The office listens on your computer only and makes no outside connections. Anyone using that computer, or your Tailscale network after `office phone`, can open it and read recent drafts.
 - Models are called with tools, web access and saved sessions turned off. This relies on the settings of each CLI, so it is a strong limit but not a guarantee. For more isolation, run the bot under a separate user account.
@@ -116,7 +135,7 @@ Restart the bot and send `support run`. Reload the office page to see the new ro
 
 ## Good to know
 
-- Runs count toward your own Codex or Claude plan. Check that your plan's terms fit how you use it.
+- Runs count toward your own Codex or Claude plan; `status` shows [how much](#what-a-run-costs). Check that your plan's terms fit how you use it.
 - The bot works only while your computer is on and awake.
 - The models can still be wrong. Read a draft before you publish it.
 - This is an early version, built with Codex CLI 0.172 and Claude Code 2.1. If a CLI update changes an option, the run stops with an error instead of dropping a restriction.

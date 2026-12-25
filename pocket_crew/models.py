@@ -10,6 +10,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from .usage import Usage, claude_limits, codex_limits, last, parse
+
 TIMEOUT = 300
 REST = 900  # Seconds to skip an engine after it runs out of quota.
 
@@ -22,14 +24,18 @@ class QuotaError(ModelError):
     """The engine is out of quota or too busy, so the next one may answer."""
 
 
-def execute(args, prompt, work):
-    """Run one CLI process without inheriting API keys. A timeout kills its whole process group."""
+def environment(path):
+    """What a CLI process gets to see. API keys are not passed on."""
     env = {key: os.environ[key] for key in ("HOME", "USER", "CODEX_HOME", "CLAUDE_CONFIG_DIR") if key in os.environ}
-    env |= {"LANG": "C.UTF-8", "NO_COLOR": "1", "DISABLE_AUTOUPDATER": "1",
-            "PATH": os.pathsep.join([str(Path(args[0]).parent), "/opt/homebrew/bin", "/usr/local/bin",
-                                     "/usr/bin", "/bin"])}
+    return env | {"LANG": "C.UTF-8", "NO_COLOR": "1", "DISABLE_AUTOUPDATER": "1",
+                  "PATH": os.pathsep.join([str(Path(path).parent), "/opt/homebrew/bin", "/usr/local/bin",
+                                           "/usr/bin", "/bin"])}
+
+
+def execute(args, prompt, work):
+    """Run one CLI process. A timeout kills its whole process group."""
     process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               text=True, env=env, cwd=work, start_new_session=True)
+                               text=True, env=environment(args[0]), cwd=work, start_new_session=True)
     try:
         output, _ = process.communicate(prompt, timeout=TIMEOUT)
     except BaseException as error:
@@ -68,11 +74,12 @@ def codex_command(path, work, model=None):
         "--output-schema", str(work / "schema.json"), "-o", str(work / "output.json"), "-"]
 
 
-def codex(path, work, prompt, schema, model=None):
+def codex(path, work, prompt, schema, usage, model=None):
     (work / "schema.json").write_text(json.dumps(schema))
     output = work / "output.json"
     output.unlink(missing_ok=True)
     code, events = execute(codex_command(path, work, model), prompt, work)
+    usage.count(last(parse(events), "turn.completed").get("usage"), "input_tokens")  # already includes cached tokens
     if code:
         raise explain("Codex", " ".join(line for line in events.splitlines() if "error" in line or "failed" in line))
     for line in events.splitlines():
@@ -83,19 +90,20 @@ def codex(path, work, prompt, schema, model=None):
 
 
 def claude_command(path, schema, model=None):
-    return [path, "-p", "--output-format", "json", "--model", model or "sonnet", "--effort", "medium",
+    return [path, "-p", "--output-format", "stream-json", "--verbose", "--model", model or "sonnet",
+            "--effort", "medium",
             "--safe-mode", "--restricted", "--tools", "", "--strict-mcp-config", "--disable-slash-commands",
             "--no-chrome", "--no-session-persistence", "--permission-mode", "dontAsk",
             "--system-prompt", "Do the task you are given and fill in only the requested fields.",
             "--json-schema", json.dumps(schema)]
 
 
-def claude(path, work, prompt, schema, model=None):
+def claude(path, work, prompt, schema, usage, model=None):
     code, raw = execute(claude_command(path, schema, model), prompt, work)
-    try:
-        reply = json.loads(raw)
-    except ValueError:
-        reply = {}
+    events = parse(raw)
+    reply, now = last(events, "result"), claude_limits(events)
+    usage.limits.setdefault("Claude", [now, now])[1] = now
+    usage.count(reply.get("usage"), "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
     answer = reply.get("structured_output")
     if code or reply.get("is_error") or not isinstance(answer, dict):
         raise explain("Claude", str(reply.get("result", "")))
@@ -110,7 +118,29 @@ class Models:
 
     def __init__(self, engines, work):
         self.engines, self.work = engines, work
-        self.resting, self.used = {}, set()
+        self.resting, self.used, self.usage = {}, set(), Usage()
+
+    def codex_limits(self):
+        """None when Codex is not set up, is resting or cannot say."""
+        path = next((engine["path"] for engine in self.engines if engine["name"] == "codex"), None)
+        if not path or time.monotonic() < self.resting.get("codex", 0):
+            return None
+        self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return codex_limits(path, self.work, environment(path))
+
+    def begin(self):
+        """Start counting for one run."""
+        self.used.clear()
+        self.usage.clear()
+        self.usage.limits["Codex"] = [self.codex_limits(), None]
+
+    def finish(self):
+        """Read Codex again if it worked. Claude reports its own limits with every answer."""
+        if any(call[0] == "Codex" for call in self.usage.calls):
+            self.usage.limits["Codex"][1] = self.codex_limits()
+        else:
+            self.usage.limits.pop("Codex", None)
+        return self.usage
 
     def ask(self, prompt, schema):
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -120,9 +150,12 @@ class Models:
             if time.monotonic() < self.resting.get(name, 0):
                 reasons.append(f"{name.title()} is out of quota")
                 continue
+            self.usage.calls.append([name.title(), None, None])
             try:
-                answer = ENGINES[name](engine["path"], self.work, prompt, schema, engine.get("model"))
+                answer = ENGINES[name](engine["path"], self.work, prompt, schema, self.usage, engine.get("model"))
             except QuotaError as error:
+                if not self.usage.calls[-1][1]:
+                    self.usage.calls.pop()  # refused before any work
                 self.resting[name] = time.monotonic() + REST
                 reasons.append(str(error))
             except (OSError, ValueError):

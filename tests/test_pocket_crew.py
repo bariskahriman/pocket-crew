@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from pocket_crew import __main__ as cli
-from pocket_crew import bot, crew, models, telegram
+from pocket_crew import bot, crew, models, telegram, usage
 
 TEAMS = crew.load(ROOT / "teams.toml")
 
@@ -35,13 +35,23 @@ class FakeTelegram:
 
 class FakeModels:
     def __init__(self):
-        self.used, self.prompts, self.error = set(), [], None
+        self.used, self.prompts, self.error, self.usage = set(), [], None, usage.Usage()
+        self.tokens, self.after = ["Claude", 1000, 200], {}
         self.answers = [
             {"worth_doing": True, "title": "Watercolor clip", "reason": "It is the favorite.", "brief": "Short clip"},
             {"draft": "First draft"},
             {"verdict": "fixed", "draft": "Final draft", "review_note": "Made it shorter.", "question": "Post it?"}]
 
+    def begin(self):
+        self.used.clear()
+        self.usage.clear()
+
+    def finish(self):
+        self.usage.limits.update(self.after)
+        return self.usage
+
     def ask(self, prompt, schema):
+        self.usage.calls.append(list(self.tokens))
         if self.error:
             raise self.error
         answer = self.answers[len(self.prompts) % 3]
@@ -116,6 +126,23 @@ class Chat(unittest.TestCase):
         self.assertIn("today's limit of 3", self.say("growth run", "growth run", "growth run"))
         self.assertIn("3/3", self.say("status"))
 
+    def test_usage_is_shown_only_in_the_status(self):
+        self.assertIn("AI use today: none recorded.", self.say("status"))
+        self.models.after = {"Claude": [{"weekly": (31, 9)}, {"weekly": (33, 9)}]}
+        self.say("fact: a", "product run")
+        self.assertNotRegex("".join(self.telegram.sent[-3:]), "token|limit")
+        self.models.tokens, self.models.error = ["Codex", None, None], models.ModelError("Codex failed")
+        self.models.after = {"Codex": [None, None]}
+        self.say("growth run")
+        status = self.say("status")
+        self.assertIn("AI use today: Claude 3 calls, 4k tokens; Codex 1 call (1 not measured).", status)
+        self.assertRegex(status, r"Claude limit \([-\d]+ [\d:]+\): weekly 33% \(\+2\)")
+        self.assertRegex(status, r"Codex limit \(.+\): could not be read")
+
+    def test_a_usage_problem_never_affects_the_run(self):
+        self.models.finish = mock.Mock(side_effect=RuntimeError("x"))
+        self.assertEqual(self.say("fact: a", "growth run"), "Final draft")
+
     def test_facts(self):
         self.say("fact: one", "fact: two: with a colon", "forget 1")
         self.assertEqual(self.bot.facts(), ["two: with a colon"])
@@ -141,11 +168,12 @@ class Engines(unittest.TestCase):
                 mock.patch.object(models, "codex_command", return_value=script(codex)) as command, \
                 mock.patch.object(models, "claude_command", return_value=script(claude)):
             both = models.Models([{"name": "codex", "path": "x"}, {"name": "claude", "path": "x"}], Path(folder) / "w")
+            self.usage = both.usage
             answers = [both.ask("prompt", crew.DRAFT) for _ in range(times)]
             return answers, both.used, command.call_count
 
     fail = staticmethod(lambda text: f"print({json.dumps({'type': 'turn.failed', 'error': {'message': text}})!r});sys.exit(1)")
-    good = "print(json.dumps(dict(is_error=False, structured_output=dict(draft='from claude'))))"
+    good = "print(json.dumps(dict(type='result', is_error=False, structured_output=dict(draft='from claude'))))"
 
     def test_codex_answers(self):
         body = "open('output.json','w').write(json.dumps(dict(draft='from codex')));print('{\"type\":\"turn.completed\"}')"
@@ -162,7 +190,7 @@ class Engines(unittest.TestCase):
             self.assertNotIn("private", str(caught.exception))
 
     def test_both_out_of_quota(self):
-        limited = "print(json.dumps(dict(is_error=True, result='You have hit your limit')));sys.exit(1)"
+        limited = "print(json.dumps(dict(type='result', is_error=True, result='You have hit your limit')));sys.exit(1)"
         with self.assertRaisesRegex(models.ModelError, "Codex is out of quota; Claude is out of quota"):
             self.ask(self.fail("usage limit"), limited)
 
@@ -176,7 +204,7 @@ class Engines(unittest.TestCase):
             self.ask("import time;time.sleep(30)", self.good)
 
     def test_api_keys_are_not_passed_on(self):
-        body = "print(json.dumps(dict(structured_output=dict(draft=' '.join(os.environ)))))"
+        body = "print(json.dumps(dict(type='result', structured_output=dict(draft=' '.join(os.environ)))))"
         with mock.patch.dict(os.environ, {"ANTHROPIC_API_KEY": "x", "OPENAI_API_KEY": "x"}):
             answers, _, _ = self.ask(self.fail("usage limit"), body)
         self.assertNotIn("API_KEY", answers[0]["draft"])
@@ -188,6 +216,74 @@ class Engines(unittest.TestCase):
         self.assertIn("features.shell_tool=false", codex)
         claude = models.claude_command("claude", crew.DRAFT)
         self.assertEqual(claude[claude.index("--tools") + 1], "")
+
+
+class Usage(unittest.TestCase):
+    ask, fail, good = Engines.ask, staticmethod(Engines.fail), Engines.good
+
+    def test_tokens_are_counted_and_unknown_is_not_zero(self):
+        body = "open('output.json','w').write('{}');"
+        done = {"type": "turn.completed", "usage": {"input_tokens": 900, "cached_input_tokens": 800, "output_tokens": 70}}
+        self.ask(body + f"print({json.dumps(done)!r})", self.good)
+        self.assertEqual(self.usage.calls, [["Codex", 900, 70]])
+        self.ask(body + "print('{}')", self.good)
+        self.assertEqual(self.usage.calls, [["Codex", None, None]])
+        reply = {"type": "result", "structured_output": {}, "usage": {
+            "input_tokens": 5, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 300, "output_tokens": 40}}
+        self.ask(self.fail("usage limit"), f"print({json.dumps(reply)!r})", 2)
+        self.assertEqual(self.usage.calls, [["Claude", 325, 40]] * 2)  # the refused Codex call is not counted
+
+    def test_claude_limits_come_with_the_answer(self):
+        event = lambda info: f"print({json.dumps({'type': 'rate_limit_event', 'rate_limit_info': info})!r});"
+        for info in ({}, {"unifiedWindows": None}, {"unifiedWindows": {"five_hour": {}}}):
+            self.ask(self.fail("usage limit"), event(info) + self.good)
+            self.assertEqual(self.usage.limits, {"Claude": [None, None]})
+        self.ask(self.fail("usage limit"), event({"unifiedWindows": {
+            "five_hour": {"utilization": 0.07, "resetsAt": 50}, "seven_day": {"utilization": 0.31, "resetsAt": 90},
+            "other": {"utilization": 1}}}) + self.good)
+        self.assertEqual(self.usage.limits["Claude"][1], {"5-hour": (7, 50), "weekly": (31, 90)})
+
+    def test_codex_limits_are_read_without_a_model_call(self):
+        def server(result):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "codex"
+                path.write_text(f"""#!{sys.executable}
+import sys, json, time
+assert sys.argv[1:] == ["app-server"]
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "account/rateLimits/read" and {result!r} is None: time.sleep(60)
+    if "id" in m: print(json.dumps({{"id": m["id"], "result": {result!r}}}), flush=True)
+""")
+                path.chmod(0o700)
+                return usage.codex_limits(str(path), folder, dict(os.environ), timeout=2)
+        window = lambda used, minutes: {"usedPercent": used, "windowDurationMins": minutes, "resetsAt": 9}
+        self.assertEqual(server({"rateLimits": {"primary": window(3, 300), "secondary": window(100, 10080)}}),
+                         {"5-hour": (3, 9), "weekly": (100, 9)})
+        for bad in ({}, {"rateLimits": {"primary": None}}, None):
+            self.assertIsNone(server(bad))
+        self.assertIsNone(usage.codex_limits("/nonexistent", "/", {}))
+
+    def test_codex_is_read_before_and_after_only_when_it_worked(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(models, "codex_limits", side_effect=["before", "after", "before"]) as read:
+            both = models.Models([{"name": "codex", "path": "x"}, {"name": "claude", "path": "x"}], Path(folder) / "w")
+            both.begin()
+            both.usage.calls.append(["Codex", 1, 1])
+            self.assertEqual(both.finish().limits, {"Codex": ["before", "after"]})
+            both.begin()
+            self.assertEqual((both.finish().limits, both.usage.calls), ({}, []))
+            alone = models.Models([{"name": "claude", "path": "x"}], Path(folder) / "w")
+            alone.begin()
+            self.assertEqual((alone.finish().limits, read.call_count), ({}, 3))
+
+    def test_the_rise_is_shown_only_when_known(self):
+        week = lambda percent, reset=9000: {"weekly": (percent, reset)}
+        self.assertEqual(usage.level(week(31), week(33)), "weekly 33% (+2)")
+        self.assertEqual(usage.level(week(31, 0), week(32)), "weekly 32% (+1)")
+        self.assertEqual(usage.level(week(0), week(1, 99000)), "weekly 1% (+1)")
+        for before in (week(5), None, week(90), week(2, 99000)):  # no rise, unknown, renewed
+            self.assertEqual(usage.level(before, week(5)), "weekly 5%")
 
 
 class Setup(unittest.TestCase):

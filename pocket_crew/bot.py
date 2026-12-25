@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from . import crew, office
 from .models import ModelError
 from .telegram import TelegramError
+from .usage import level, tokens
 
 FACT_LIMIT = 50
 SECRET = re.compile(r"-----BEGIN|\b(?:sk|rk|pk)[_-]\w{8,}|[A-Za-z0-9_-]{32,}")
@@ -30,7 +31,9 @@ class Bot:
             "CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, value INTEGER);"
             "CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY, text TEXT);"
             "CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, day TEXT, team TEXT, title TEXT,"
-            " outcome TEXT, draft TEXT, reply TEXT);")
+            " outcome TEXT, draft TEXT, reply TEXT);"
+            "CREATE TABLE IF NOT EXISTS usage(day TEXT, team TEXT, model TEXT, sent INTEGER, received INTEGER);"
+            "CREATE TABLE IF NOT EXISTS limits(model TEXT PRIMARY KEY, time TEXT, text TEXT);")
 
     def office(self, *active):
         """Tell the virtual office what is happening. A failure here must never affect a run."""
@@ -43,6 +46,19 @@ class Bot:
             if not self.office_failed:
                 log("office", error)
             self.office_failed = True
+
+    def spent(self, team):
+        """Save the tokens and limits of the run that just ended. A failure here must never affect the run."""
+        try:
+            usage, now = self.models.finish(), datetime.now()
+            today = now.astimezone(timezone.utc).date().isoformat()
+            with self.db:
+                self.db.executemany("INSERT INTO usage VALUES(?,?,?,?,?)", [(today, team, *c) for c in usage.calls])
+                self.db.executemany("INSERT OR REPLACE INTO limits VALUES(?,?,?)", [
+                    (model, now.strftime("%Y-%m-%d %H:%M"), level(before, after) if after else "could not be read")
+                    for model, (before, after) in usage.limits.items()])
+        except Exception as error:
+            log("usage", error)
 
     def help(self):
         return "\n".join(["Start a team:", *(f"• {key} run" for key in self.teams),
@@ -87,8 +103,13 @@ class Bot:
 
     def status(self):
         last = self.db.execute("SELECT team, title, outcome FROM runs ORDER BY id DESC LIMIT 1").fetchone()
-        return (f"Up and running. {self.runs_today()[1]}/{self.daily_runs} runs today, {len(self.facts())} facts.\n"
-                + (f"Last run: {last[0]}, {last[1] or 'no title'}, {last[2]}." if last else "No runs yet."))
+        today, runs = self.runs_today()
+        spent = tokens(self.db.execute("SELECT model, sent, received FROM usage WHERE day=?", (today,)).fetchall())
+        limits = self.db.execute("SELECT model, time, text FROM limits ORDER BY model")
+        return (f"Up and running. {runs}/{self.daily_runs} runs today, {len(self.facts())} facts.\n"
+                + (f"Last run: {last[0]}, {last[1] or 'no title'}, {last[2]}." if last else "No runs yet.")
+                + f"\nAI use today: {spent or 'none recorded'}."
+                + "".join(f"\n{model} limit ({when}): {text}" for model, when, text in limits))
 
     def run_team(self, key, topic):
         today, used = self.runs_today()
@@ -115,13 +136,15 @@ class Bot:
 
         try:
             self.telegram.text(f"{team['name']} is on it. This can take a few minutes.")
-            self.models.used.clear()
+            self.models.begin()
             try:
                 result = crew.run(ask, team, self.language, facts, history, drafts, topic)
             except (ModelError, ValueError, KeyError) as error:
                 log("run", error)
+                self.spent(key)
                 reason = str(error) if isinstance(error, ModelError) else "the answer was incomplete"
                 return self.telegram.text(f"{team['name']} could not finish: {reason}.")
+            self.spent(key)
             outcome = "delivery uncertain"
             self.telegram.text(crew.summary(team, result, self.models.used))
             if result["verdict"] in ("approved", "fixed"):
