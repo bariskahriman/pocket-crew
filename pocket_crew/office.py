@@ -17,6 +17,7 @@ from . import crew
 WEB = Path(__file__).resolve().parent / "web"
 PORT = 8766
 STEPS = ("choosing", "drafting", "reviewing")
+TALK = ("answering", "consulting")  # a lead in a conversation; what is said stays in Telegram
 FIELDS = ("team", "day", "title", "outcome", "reply", "draft")
 LIMIT = 20
 
@@ -30,13 +31,13 @@ def view(run, teams):
     return run
 
 
-def write(path, db, teams, team=None, step=None, run=0):
+def write(path, db, teams, team=None, step=None, run=0, asker=None):
     """Replace the whole file at once, so a reader never sees half of it."""
     rows = db.execute("SELECT id, team, day, title, outcome, reply, draft FROM runs WHERE id!=? "
                       "ORDER BY id DESC LIMIT ?", (run, LIMIT)).fetchall()
     runs = [{"id": row[0], **dict(zip(FIELDS, (value or "" for value in row[1:])))} for row in rows]
     status = {"sample": False, "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "active": {"team": team, "step": step} if team else None,
+              "active": {"team": team, "step": step, "asker": asker} if team else None,
               "runs": [view(run, teams) for run in runs if run["team"] in teams]}
     fresh = path.with_suffix(".new")
     fresh.unlink(missing_ok=True)
@@ -55,7 +56,10 @@ def read(path, teams):
             raise ValueError("status file permissions")
         raw = json.loads(file.read(1_000_001))
     written, active = datetime.fromisoformat(raw["updated"]), raw["active"]
-    if written.tzinfo is None or active is not None and (active["team"] not in teams or active["step"] not in STEPS):
+    asker = active and active.get("asker")
+    if (written.tzinfo is None
+            or active is not None and (active["team"] not in teams or active["step"] not in STEPS + TALK)
+            or (asker not in teams if active and active["step"] == "consulting" else asker is not None)):
         raise ValueError("status file format")
     runs = []
     for run in raw["runs"][:50]:
@@ -66,7 +70,7 @@ def read(path, teams):
         if run["team"] in teams:  # a team removed from teams.toml has no room
             runs.append(view({"id": run["id"], **fields}, teams))
     return {"sample": False, "updated": written.isoformat(), "runs": runs,
-            "active": active and {"team": active["team"], "step": active["step"]}}
+            "active": active and {"team": active["team"], "step": active["step"], "asker": asker}}
 
 
 def sample(scene, teams, now=None):
@@ -88,7 +92,8 @@ def sample(scene, teams, now=None):
         runs.insert(0, (5, team(3), today, "", "failed", "", ""))
     written = now - timedelta(hours=2) if scene == "stale" else now
     return {"sample": True, "updated": written.isoformat(timespec="seconds"),
-            "active": {"team": team(1), "step": scene} if scene in STEPS else None,
+            "active": {"team": team(1), "step": scene, "asker": team(0) if scene == "consulting" else None}
+            if scene in STEPS + TALK else None,
             "runs": [] if scene == "empty" else [view({"id": n, **dict(zip(FIELDS, rest))}, teams) for n, *rest in runs]}
 
 
@@ -111,6 +116,7 @@ class Handler(SimpleHTTPRequestHandler):
             teams = crew.load(self.server.teams)
             if url.path == "/api/teams":
                 answer = [{"id": key, "private": bool(team.get("private")),
+                           "person": team.get("person", ""),
                            **{name: team[name] for name in ("name", "lead", "specialist")}} for key, team in teams.items()]
             else:
                 answer = sample(scene[0], teams) if scene else read(self.server.status, teams)
@@ -122,6 +128,8 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        # An open page reloads itself when its own files have changed.
+        self.send_header("X-Version", str(max(file.stat().st_mtime_ns for file in WEB.rglob("*"))))
         self.end_headers()
         self.wfile.write(body)
 

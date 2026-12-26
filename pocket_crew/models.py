@@ -128,18 +128,20 @@ class Models:
         self.work.mkdir(mode=0o700, parents=True, exist_ok=True)
         return codex_limits(path, self.work, environment(path))
 
-    def begin(self):
-        """Start counting for one run."""
+    def begin(self, read=True):
+        """Start counting for one run or chat. A chat skips the slower reading of the Codex limits."""
         self.used.clear()
         self.usage.clear()
-        self.usage.limits["Codex"] = [self.codex_limits(), None]
+        if read:
+            self.usage.limits["Codex"] = [self.codex_limits(), None]
 
     def finish(self):
         """Read Codex again if it worked. Claude reports its own limits with every answer."""
-        if any(call[0] == "Codex" for call in self.usage.calls):
-            self.usage.limits["Codex"][1] = self.codex_limits()
-        else:
-            self.usage.limits.pop("Codex", None)
+        if "Codex" in self.usage.limits:
+            if any(call[0] == "Codex" for call in self.usage.calls):
+                self.usage.limits["Codex"][1] = self.codex_limits()
+            else:
+                del self.usage.limits["Codex"]
         return self.usage
 
     def ask(self, prompt, schema):

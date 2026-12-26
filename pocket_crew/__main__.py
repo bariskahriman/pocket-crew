@@ -61,7 +61,7 @@ def setup():
     CONFIG.unlink(missing_ok=True)
     with os.fdopen(os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
         json.dump({"token": token, "chat": telegram.chat, "language": language, "daily_runs": 5,
-                   "engines": engines}, file, indent=2)
+                   "daily_chats": 30, "engines": engines}, file, indent=2)
     bot = build()
     bot.save_offset(offset)
     telegram.text("Connected. Only you can use this bot.\n\n" + bot.help())
@@ -76,7 +76,7 @@ def build():
     config = json.loads(CONFIG.read_text())
     return Bot(Telegram(config["token"], config["chat"]), Models(config["engines"], HOME / "work"),
                crew.load(ROOT / "teams.toml"), HOME / "crew.sqlite", config["language"], config["daily_runs"],
-               HOME / "office.json")
+               HOME / "office.json", config.get("daily_chats", 30))
 
 
 def launchctl(*args):

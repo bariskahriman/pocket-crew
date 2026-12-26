@@ -39,6 +39,12 @@ class Telegram:
     def updates(self, offset, wait=50):
         return self.call("getUpdates", {"offset": offset, "timeout": wait, "allowed_updates": ["message"]}, wait + 15)
 
+    def typing(self):
+        try:
+            self.call("sendChatAction", {"chat_id": self.chat, "action": "typing"}, 5)
+        except TelegramError:
+            pass  # only a courtesy
+
     def text(self, text):
         for start in range(0, len(text), 3500):
             self.call("sendMessage", {"chat_id": self.chat, "text": text[start:start + 3500]})

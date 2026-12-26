@@ -5,7 +5,8 @@ import { makePlan, PHONE } from './plan.js';
 const STEPS = [['choosing', 'Choose'], ['drafting', 'Draft'], ['reviewing', 'Review']];
 const OUTCOME = { approved: 'Approved', fixed: 'Fixed by the lead', rejected: 'The lead rejected the draft', nothing: 'Nothing worth doing',
   failed: 'The run failed', interrupted: 'The run was interrupted', 'delivery uncertain': 'Delivery uncertain, check Telegram' };
-const SCENES = { drafting: 'Specialist drafting', choosing: 'Lead choosing', reviewing: 'Lead reviewing', waiting: 'Waiting for a reply',
+const SCENES = { drafting: 'Specialist drafting', choosing: 'Lead choosing', reviewing: 'Lead reviewing',
+  answering: 'Lead answering you', consulting: 'Lead asking a colleague', waiting: 'Waiting for a reply',
   failed: 'Run failed', empty: 'No work yet', stale: 'Old news' };
 // The bot refreshes the file about once a minute. During a run it is silent for the length of one model call.
 const STALE = 12 * 60e3;
@@ -26,10 +27,11 @@ const { PLAN, ROOMS, SIZE } = makePlan(TEAMS.map(t => t.id));
 
 // Sample data is only for checking the design: open the page with ?demo.
 let scene = new URLSearchParams(location.search).has('demo') ? 'drafting' : null;
-let latest = null, open = null, noFile = false;
+let version = null, latest = null, open = null, noFile = false;
 
 const cards = {}, bubbles = {}, names = {}, signs = {};
 for (const t of TEAMS) {
+  t.who = t.person || t.lead;
   const color = ROOMS[t.id].accent, card = cards[t.id] = el('section', '', 'card');
   card.style.setProperty('--color', color);
   const steps = el('ol', '', 'steps'), last = el('div', '', 'last'), text = el('p'), button = el('button', 'Open work');
@@ -39,14 +41,16 @@ for (const t of TEAMS) {
   button.setAttribute('aria-label', `Open the work of ${t.name}`);
   button.onclick = () => { open = t.id; drawFile(); $('file').showModal(); };
   last.append(text, button);
-  card.append(el('h2', t.name), steps, last);
+  const heading = el('h2', t.name);
+  if (t.person) heading.append(el('small', `${t.person}, ${t.lead}`));
+  card.append(heading, steps, last);
   $('cards').append(card);
   signs[t.id] = el('span', t.name, 'sign');
   signs[t.id].style.setProperty('--color', color);
   $('labels').append(signs[t.id]);
   for (const role of ['lead', 'specialist']) {
     const id = ROOMS[t.id][role];
-    $('labels').append(names[id] = el('span', t[role], 'name'), bubbles[id] = el('span', '', 'bubble'));
+    $('labels').append(names[id] = el('span', role === 'lead' ? t.who : t.specialist, 'name'), bubbles[id] = el('span', '', 'bubble'));
   }
 }
 
@@ -83,15 +87,16 @@ function label() {
 }
 
 let before = null;
-/** What each character does for a team's step: -1 rests, 0 lead chooses, 1 specialist drafts, 2 lead reviews. */
-function act(team, step, bubble) {
+/** What each character does for a team's step: -1 rests, 0 lead chooses, 1 specialist drafts, 2 lead reviews.
+ * `speech` is what a lead in a conversation is doing. */
+function act(team, step, bubble, speech, writes) {
   const room = ROOMS[team];
-  office.calis(room.lead, step === 0 || step === 2 ? 'Read' : null);
+  office.calis(room.lead, step === 0 || step === 2 ? 'Read' : writes ? 'Write' : null);
   office.calis(room.specialist, step === 1 ? 'Write' : null);
-  bubbles[room.lead].textContent = ['Choosing an idea', '', 'Reviewing'][step] ?? bubble;
+  bubbles[room.lead].textContent = ['Choosing an idea', '', 'Reviewing'][step] ?? (speech || bubble);
   bubbles[room.specialist].textContent = step === 1 ? 'Writing the draft' : '';
   // Only a step that was seen to change is acted out: the brief goes to the specialist, the draft to the lead.
-  if (before?.[team] === 0 && step === 1) office.ugra(room.lead, ...room.toSpecialist, 4);
+  if ([0, 'speech'].includes(before?.[team]) && step === 1) office.ugra(room.lead, ...room.toSpecialist, 4);
   if (before?.[team] === 1 && step === 2) office.ugra(room.specialist, ...room.toLead, 4);
 }
 
@@ -106,35 +111,43 @@ function draw(data) {
   const active = data?.active ?? null;
   const known = age < STALE && age > -2 * 60e3;
   const runs = data?.runs ?? [];
-  // The bot applies "used" or "rejected" only to the newest delivered draft, so only that one can wait.
-  const newest = runs.find(r => ['approved', 'fixed'].includes(r.outcome));
-  const waiting = newest && !newest.reply ? newest : null;
+  // "Leo, used" answers that team's newest delivered draft, so one draft per team can wait.
+  const waiting = TEAMS.filter(t => {
+    const newest = runs.find(r => r.team === t.id && ['approved', 'fixed'].includes(r.outcome));
+    return newest && !newest.reply;
+  });
+  const who = known ? TEAMS.find(t => t.id === active?.team) : null;
+  const asker = who && TEAMS.find(t => t.id === active.asker);
+  const talks = who && ['answering', 'consulting'].includes(active.step);
   $('stage').classList.toggle('unknown', !known);
   office.durdur(!known);
   const now = {};
   for (const t of TEAMS) {
     const card = cards[t.id], run = runs.find(r => r.team === t.id);
     const step = known && active?.team === t.id ? STEPS.findIndex(s => s[0] === active.step) : -1;
-    card.classList.toggle('live', step >= 0);
+    const writes = talks && who === t;
+    const speech = writes ? asker ? `Advising ${asker.who}` : 'Writing to you' : asker === t ? `Asking ${who.who}` : '';
+    card.classList.toggle('live', step >= 0 || !!speech);
     card.querySelectorAll('.steps li').forEach((li, n) => {
       li.className = n < step ? 'done' : n === step ? 'now' : '';
       if (n === step) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
     });
-    const waits = waiting?.team === t.id;
-    now[t.id] = step;
-    act(t.id, step, !known ? '' : waits ? 'Waiting for your reply' : run?.outcome === 'failed' ? 'Run not finished' : '');
+    const waits = waiting.includes(t);
+    now[t.id] = speech ? 'speech' : step;
+    act(t.id, step, !known ? '' : waits ? 'Waiting for your reply' : run?.outcome === 'failed' ? 'Run not finished' : '', speech, writes);
     const [top, small] = [card.querySelector('.last span'), card.querySelector('.last small')];
     top.textContent = !run ? (data ? 'No work yet' : 'No information') : 'Last: ' + title(run);
-    small.textContent = !run ? '' : waits ? 'Reply in Telegram: used, edited or rejected' : about(run);
+    small.textContent = !run ? '' : waits ? `Reply in Telegram: ${t.person || t.id}, used (or edited, rejected)` : about(run);
     small.className = waits ? 'waiting' : '';
     card.querySelector('button').hidden = !run;
   }
   before = known ? now : null;
-  const name = TEAMS.find(t => t.id === active?.team)?.name;
   $('status').textContent = !data ? noFile ? 'The bot has not written its status yet. Start it with: python3 -m pocket_crew run' : 'The status cannot be read. The bot may still be running.'
     : !known ? `Status unknown. Last news: ${ago(age)}.`
-    : name ? `${name} is working.`
-    : waiting ? 'A draft is waiting for your reply.' : 'The crew is idle. Start a run from Telegram.';
+    : asker ? `${asker.who} is asking ${who.who}.`
+    : talks ? `${who.who} is writing to you.`
+    : who ? `${who.name} is working.`
+    : waiting.length ? `Waiting for your reply: ${waiting.map(t => t.name).join(', ')}.` : 'The crew is idle. Start a run from Telegram.';
 }
 
 function drawFile() {
@@ -179,6 +192,9 @@ async function refresh() {
   try {
     const answer = await fetch('api/status' + (wanted ? '?scene=' + wanted : ''), { cache: 'no-store' });
     noFile = answer.status === 404;
+    const fresh = answer.headers.get('X-Version');
+    if (version && fresh && fresh !== version) return location.reload();
+    version = fresh ?? version;
     if (answer.ok) data = await answer.json();
   } catch { noFile = false; /* shown as unreadable */ }
   if (wanted !== scene) return;

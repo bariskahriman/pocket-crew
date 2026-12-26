@@ -94,12 +94,14 @@ class Office(unittest.TestCase):
         self.assertEqual(used - known, set())
 
     def test_rooms_follow_teams_toml(self):
-        self.assertEqual([(t["id"], t["name"], t["lead"], t["specialist"]) for t in self.fetch("/api/teams")[1]],
-                         [(key, t["name"], t["lead"], t["specialist"]) for key, t in TEAMS.items()])
+        self.assertEqual([(t["id"], t["name"], t["lead"], t["specialist"], t["person"]) for t in self.fetch("/api/teams")[1]],
+                         [(key, t["name"], t["lead"], t["specialist"], t["person"]) for key, t in TEAMS.items()])
 
     def test_sample_scenes(self):
         now = datetime(2026, 12, 25, 12, tzinfo=timezone.utc)
-        self.assertEqual(office.sample("reviewing", TEAMS, now)["active"], {"team": "growth", "step": "reviewing"})
+        self.assertEqual(office.sample("reviewing", TEAMS, now)["active"], {"team": "growth", "step": "reviewing", "asker": None})
+        self.assertEqual(office.sample("consulting", TEAMS, now)["active"],
+                         {"team": "growth", "step": "consulting", "asker": "management"})
         self.assertIsNone(office.sample("waiting", TEAMS, now)["active"])
         self.assertEqual(office.sample("empty", TEAMS, now)["runs"], [])
         self.assertTrue(office.sample("failed", {"growth": TEAMS["growth"]}, now)["sample"])
@@ -109,13 +111,40 @@ class Office(unittest.TestCase):
         answer = self.models.ask
         self.models.ask = lambda *args: (seen.append(self.fetch()[1]), answer(*args))[1]
         self.say("fact: People like watercolor", "growth run")
-        self.assertEqual([s["active"] for s in seen], [{"team": "growth", "step": step} for step in office.STEPS])
+        self.assertEqual([s["active"] for s in seen], [{"team": "growth", "step": step, "asker": None} for step in office.STEPS])
         self.assertEqual([s["runs"] for s in seen], [[], [], []])
         code, status = self.fetch()
         self.assertEqual((code, status["active"], status["sample"]), (200, None, False))
         self.assertEqual([(r["title"], r["outcome"], r["draft"]) for r in status["runs"]],
                          [("Watercolor clip", "fixed", "Final draft")])
         self.assertEqual(self.file.stat().st_mode & 0o777, 0o600)
+
+    def test_conversations_are_shown_without_their_text(self):
+        seen, answer = [], self.models.ask
+        self.models.ask = lambda *args: (seen.append(self.fetch()[1]["active"]), answer(*args))[1]
+        self.models.talk = [{"step": "consult", "answer": "SECRET", "ask": ["Iris"], "question": "SECRET"}]
+        self.say("Leo, SECRET")
+        self.assertEqual([(a["team"], a["step"], a["asker"]) for a in seen],
+                         [("growth", "answering", None), ("creative", "consulting", "growth"), ("growth", "answering", None)])
+        self.assertIsNone(self.fetch()[1]["active"])
+        self.assertNotIn("SECRET", self.file.read_text())
+
+    def test_a_file_from_an_older_bot_still_works(self):
+        office.write(self.file, self.bot.db, TEAMS, "growth", "choosing")
+        raw = json.loads(self.file.read_text())
+        del raw["active"]["asker"]
+        self.file.write_text(json.dumps(raw))
+        self.assertEqual(self.fetch()[0], 200)
+
+    def test_an_update_changes_the_version_an_open_page_watches(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(office, "WEB", Path(folder)):
+            page = Path(folder) / "office.js"
+            page.write_text("1")
+            version = lambda: self.get("/api/status")[1]["X-Version"]
+            first = version()
+            self.assertEqual(version(), first)
+            os.utime(page, (1, 9_999_999_999))
+            self.assertNotEqual(version(), first)
 
     def test_a_failed_run_leaves_the_team_idle(self):
         self.models.error = models.ModelError("Claude failed")
@@ -148,7 +177,8 @@ class Office(unittest.TestCase):
         run = good["runs"][0]
         for bad in ("", "[]", "null", "{", "[" * 100_000, good | {"updated": "yesterday"}, good | {"updated": None},
                     good | {"updated": "2026-12-25T10:00:00"}, good | {"active": {"team": "x", "step": "drafting"}},
-                    good | {"active": "growth"}, good | {"runs": [run | {"draft": {}}]}, good | {"runs": None},
+                    good | {"active": "growth"}, good | {"active": {"team": "growth", "step": "consulting"}},
+                    good | {"active": {"team": "growth", "step": "answering", "asker": "x"}}, good | {"runs": [run | {"draft": {}}]}, good | {"runs": None},
                     good | {"runs": [run | {"day": "x"}]}, good | {"runs": [run | {"team": []}]}):
             with self.subTest(str(bad)[:60]):
                 self.file.write_text(bad if isinstance(bad, str) else json.dumps(bad))

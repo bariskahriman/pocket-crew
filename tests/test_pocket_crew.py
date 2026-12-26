@@ -13,7 +13,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from pocket_crew import __main__ as cli
-from pocket_crew import bot, crew, models, telegram, usage
+from pocket_crew import bot, crew, leads, models, telegram, usage
 
 TEAMS = crew.load(ROOT / "teams.toml")
 
@@ -27,6 +27,9 @@ class FakeTelegram:
     def updates(self, offset, wait=0):
         return [u for u in self.queue if u["update_id"] >= offset]
 
+    def typing(self):
+        pass
+
     def text(self, text):
         if self.fail:
             raise telegram.TelegramError("sendMessage failed: TimeoutError")
@@ -37,12 +40,13 @@ class FakeModels:
     def __init__(self):
         self.used, self.prompts, self.error, self.usage = set(), [], None, usage.Usage()
         self.tokens, self.after = ["Claude", 1000, 200], {}
+        self.talk, self.talks = [], []  # what leads answer next, and the prompts they got
         self.answers = [
             {"worth_doing": True, "title": "Watercolor clip", "reason": "It is the favorite.", "brief": "Short clip"},
             {"draft": "First draft"},
             {"verdict": "fixed", "draft": "Final draft", "review_note": "Made it shorter.", "question": "Post it?"}]
 
-    def begin(self):
+    def begin(self, read=True):
         self.used.clear()
         self.usage.clear()
 
@@ -54,6 +58,12 @@ class FakeModels:
         self.usage.calls.append(list(self.tokens))
         if self.error:
             raise self.error
+        if "answer" in schema["required"]:  # a lead in a conversation
+            answer = {name: [] if name == "ask" else "" for name in schema["required"]} | {"answer": "Sure."}
+            if "step" in answer:
+                answer |= {"step": "reply"} | (self.talk.pop(0) if self.talk else {})
+            self.talks.append((prompt, schema))
+            return answer
         answer = self.answers[len(self.prompts) % 3]
         assert set(answer) == set(schema["required"])
         self.prompts.append(prompt)
@@ -65,7 +75,7 @@ def message(text, sender=7, chat=7, kind="private"):
     return {"from": {"id": sender}, "chat": {"id": chat, "type": kind}, "text": text}
 
 
-class Chat(unittest.TestCase):
+class ChatSetup(unittest.TestCase):
     def setUp(self):
         self.telegram, self.models = FakeTelegram(), FakeModels()
         self.bot = bot.Bot(self.telegram, self.models, TEAMS, ":memory:", "Turkish", 3)
@@ -79,11 +89,13 @@ class Chat(unittest.TestCase):
             self.bot.handle(message(text))
         return self.telegram.sent[-1] if self.telegram.sent else None
 
+
+class Chat(ChatSetup):
     def test_only_the_paired_private_chat_is_answered(self):
-        for m in (message("status", sender=8), message("status", chat=8), message("status", kind="group"),
-                  message("x" * 2001), {}, {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}}):
+        for m in (message("status", sender=8), message("status", chat=8), message("status", kind="group"), {}, {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}}):
             self.bot.handle(m)
         self.assertEqual(self.telegram.sent, [])
+        self.assertIn("too long", self.say("x" * 2001))
 
     def test_a_run_needs_facts_first(self):
         self.assertEqual(self.say("growth run"), bot.WELCOME)
@@ -149,7 +161,7 @@ class Chat(unittest.TestCase):
         self.assertIn("looks like a key", self.say("fact: sk-" + "a1" * 10))
         self.assertIn("no fact", self.say("forget 9"))
         self.assertEqual(self.say("facts"), "1. two: with a colon")
-        self.assertIn("growth run", self.say("hello"))
+        self.assertIn("growth run", self.say("help"))
 
     def test_uncertain_send_is_not_repeated(self):
         self.telegram.queue = [{"update_id": 5, "message": message("status")}]
@@ -158,6 +170,95 @@ class Chat(unittest.TestCase):
         self.telegram.fail = False
         self.bot.step()
         self.assertEqual(self.telegram.sent, [])
+
+
+class Conversation(ChatSetup):
+    def test_who_is_called(self):
+        for text, key in {"Leo, what now?": "growth", "hi NORA": "management", "Good morning, Iris!": "creative",
+                          "theo how is it going": "product", "Leo and Nora, look": "growth", "Leo's idea": None,
+                          "Merhaba Leo, nasılsın": "growth", "I think Leo is right": None, "Leonard, hi": None,
+                          "What now?": None}.items():
+            with self.subTest(text):
+                self.assertEqual(leads.addressed(text, TEAMS)[0], key)
+
+    def test_the_conversation_goes_on_without_a_name(self):
+        self.models.talk = [{"answer": "Hi!"}, {"answer": "A short clip."}]
+        self.assertEqual(self.say("Leo, hello"), "Leo: Hi!")
+        self.assertEqual(self.say("What should we post?"), "Leo: A short clip.")
+        self.assertIn("Founder: Leo, hello\nLeo: Hi!\nFounder: What should we post?", self.models.talks[1][0])
+        self.assertIn("Write in Turkish", self.models.talks[1][0])
+        self.assertEqual(self.models.prompts, [])
+        with mock.patch.object(bot.time, "time", return_value=bot.time.time() + bot.PAUSE + 5):
+            self.assertEqual(self.say("And now?"), "Nora: Sure.")
+
+    def test_a_lead_consults_once_and_colleagues_call_nobody(self):
+        self.models.talk = [{"step": "consult", "answer": "Nora, Iris?", "ask": ["Nora", "Iris", "Theo"], "question": "Worth it?"},
+                            {"answer": "We agree."}]
+        self.say("fact: a", "Leo, is it worth it?")
+        self.assertEqual([t.split(":")[0] for t in self.telegram.sent[1:]], ["Leo", "Nora", "Iris", "Leo"])
+        prompts = self.models.talks
+        self.assertEqual(prompts[1][1]["required"], ["answer"])
+        self.assertIn("Worth it?", prompts[1][0])
+        self.assertNotIn("CONVERSATION", prompts[1][0])
+        self.assertNotIn("consult", prompts[3][1]["properties"]["step"]["enum"])
+
+    def test_the_coordinator_consults_one(self):
+        self.models.talk = [{"step": "consult", "answer": "?", "ask": ["Leo", "Iris"], "question": "?"}]
+        self.say("fact: a", "Nora, thoughts?")
+        self.assertEqual(len(self.models.talks), 3)
+
+    def test_a_lead_starts_its_own_team_with_its_own_choice(self):
+        self.models.answers = self.models.answers[1:] + self.models.answers[:1]
+        self.models.talk = [{"step": "start", "answer": "On it.", "title": "Clip", "reason": "Liked.", "brief": "Short"}]
+        self.assertEqual(self.say("fact: a", "Leo, draft a clip"), "Final draft")
+        self.assertEqual(len(self.models.prompts), 2)  # no separate choice
+        self.assertEqual(self.telegram.sent[1], "Leo: On it.")
+        self.assertIn("Leo proposes: Clip", self.telegram.sent[2])
+        self.assertNotIn("team", self.models.talks[0][1]["required"])
+        self.assertIn("Noted for “Clip”", self.say("Leo, rejected: too long"))
+        self.assertEqual(self.bot.db.execute("SELECT reply FROM runs").fetchone()[0], "rejected: too long")
+        self.assertIn("no draft", self.say("Iris, used"))
+        self.assertIn("Noted for", self.say("growth used"))
+
+    def test_the_coordinator_briefs_another_team(self):
+        self.models.talk = [{"step": "start", "answer": "Iris will.", "team": "creative", "brief": "BRIEF"}]
+        self.assertEqual(self.say("fact: a", "please get me a concept"), "Final draft")
+        self.assertIn("Iris is on it", self.telegram.sent[2])
+        self.assertEqual(len(self.models.prompts), 3)
+        self.assertIn("BRIEF", self.models.prompts[0])
+
+    def test_work_cannot_start_without_facts_or_runs(self):
+        self.say("Leo, draft a clip")
+        self.assertNotIn("start", self.models.talks[-1][1]["properties"]["step"]["enum"])
+        self.assertIn("no facts yet", self.models.talks[-1][0])
+        self.say("fact: a", "growth run", "growth run", "growth run", "Leo, draft a clip")
+        self.assertIn("used up", self.models.talks[-1][0])
+
+    def test_chat_limits_keys_and_failures(self):
+        self.assertIn("looks like a key", self.say("Leo, sk-" + "a1" * 10))
+        self.assertEqual(self.models.talks, [])
+        self.models.error = models.ModelError("Codex is out of quota")
+        self.assertIn("Leo cannot answer right now (Codex is out of quota)", self.say("Leo, hi"))
+        self.models.error, self.bot.daily_chats = None, 2
+        self.assertEqual(self.say("hi"), "Leo: Sure.")
+        self.assertIn("today's limit of 2 chat", self.say("hi"))
+        self.assertIn("2/2 chat messages", self.say("status"))
+
+    def test_unsupported_numbers_are_flagged(self):
+        self.models.talk = [{"answer": "It grew 40%."}, {"answer": "You said 40%."}]
+        self.assertIn("no source for: 40%", self.say("Leo, how are we?"))
+        self.assertNotIn("no source", self.say("Theo, we grew 40%"))
+
+    def test_crews_without_names_take_only_commands(self):
+        plain = {key: {f: v for f, v in team.items() if f != "person"} for key, team in TEAMS.items()}
+        plain = bot.Bot(self.telegram, self.models, plain, ":memory:")
+        self.addCleanup(plain.db.close)
+        plain.handle(message("Leo, hi"))
+        self.assertIn("growth run", self.telegram.sent[-1])
+        self.assertNotIn("by name", self.telegram.sent[-1])
+        plain.handle(message("status"))
+        self.assertNotIn("chat", self.telegram.sent[-1])
+        self.assertEqual(self.models.talks, [])
 
 
 class Engines(unittest.TestCase):
@@ -244,7 +345,7 @@ class Usage(unittest.TestCase):
         self.assertEqual(self.usage.limits["Claude"][1], {"5-hour": (7, 50), "weekly": (31, 90)})
 
     def test_codex_limits_are_read_without_a_model_call(self):
-        def server(result):
+        def server(result, timeout=15):  # a busy computer can take seconds to start Python
             with tempfile.TemporaryDirectory() as folder:
                 path = Path(folder) / "codex"
                 path.write_text(f"""#!{sys.executable}
@@ -256,12 +357,13 @@ for line in sys.stdin:
     if "id" in m: print(json.dumps({{"id": m["id"], "result": {result!r}}}), flush=True)
 """)
                 path.chmod(0o700)
-                return usage.codex_limits(str(path), folder, dict(os.environ), timeout=2)
+                return usage.codex_limits(str(path), folder, dict(os.environ), timeout)
         window = lambda used, minutes: {"usedPercent": used, "windowDurationMins": minutes, "resetsAt": 9}
         self.assertEqual(server({"rateLimits": {"primary": window(3, 300), "secondary": window(100, 10080)}}),
                          {"5-hour": (3, 9), "weekly": (100, 9)})
-        for bad in ({}, {"rateLimits": {"primary": None}}, None):
+        for bad in ({}, {"rateLimits": {"primary": None}}):
             self.assertIsNone(server(bad))
+        self.assertIsNone(server(None, 1))
         self.assertIsNone(usage.codex_limits("/nonexistent", "/", {}))
 
     def test_codex_is_read_before_and_after_only_when_it_worked(self):
@@ -273,6 +375,9 @@ for line in sys.stdin:
             self.assertEqual(both.finish().limits, {"Codex": ["before", "after"]})
             both.begin()
             self.assertEqual((both.finish().limits, both.usage.calls), ({}, []))
+            both.begin(read=False)  # a chat
+            both.usage.calls.append(["Codex", 1, 1])
+            self.assertEqual(both.finish().limits, {})
             alone = models.Models([{"name": "claude", "path": "x"}], Path(folder) / "w")
             alone.begin()
             self.assertEqual((alone.finish().limits, read.call_count), ({}, 3))
@@ -327,7 +432,11 @@ class Setup(unittest.TestCase):
         self.assertEqual([len(c.args[1]["text"]) for c in call.call_args_list], [3500, 3500, 1])
 
     def test_bad_teams_are_explained(self):
-        for text, reason in {"[growth]\nname='x'": "missing", "[fact]\nname='x'": "cannot be used", "": "no teams"}.items():
+        team = "[a]\n" + "".join(f"{field}='x'\n" for field in crew.FIELDS)
+        for text, reason in {"[growth]\nname='x'": "missing", "[fact]\nname='x'": "cannot be used", "": "no teams",
+                             team + "person='Two words'": "person", team + "person='Used'": "person",
+                             team + "person=''": "must be text", team + "manner=1": "must be text",
+                             team + "person='Al'\n" + team.replace("[a]", "[b]") + "person='AL'": "person"}.items():
             with self.subTest(text), self.assertRaisesRegex(ValueError, reason):
                 crew.load(SimpleNamespace(read_text=lambda encoding: text))
 
